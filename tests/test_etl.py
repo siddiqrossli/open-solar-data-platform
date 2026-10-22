@@ -1,5 +1,6 @@
 
 import sys
+import logging
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -54,7 +55,7 @@ def sample_data():
 
 
 # ---------------------------------------------------------
-# Tests
+# Existing tests
 # ---------------------------------------------------------
 
 def test_transform_creates_expected_number_of_records(sample_data):
@@ -95,3 +96,73 @@ def test_invalid_latitude_is_rejected(sample_data):
     assert len(valid) == 1
     assert len(invalid) == 1
     assert "Invalid latitude" in invalid[0]["error"]
+
+
+# ---------------------------------------------------------
+# Error-handling tests
+# ---------------------------------------------------------
+
+def test_extract_raises_error_when_raw_file_is_missing(monkeypatch, tmp_path):
+    missing_file = tmp_path / "missing_weather.json"
+
+    monkeypatch.setattr(etl, "RAW_FILE", missing_file)
+
+    with pytest.raises(
+        FileNotFoundError,
+        match="Raw data file not found",
+    ):
+        etl.extract()
+
+
+def test_load_logs_and_reraises_database_failure(
+    monkeypatch,
+    sample_data,
+    caplog,
+):
+    records = etl.transform(sample_data)
+    valid_records, invalid_records = etl.validate(records)
+
+    assert not invalid_records
+    assert len(valid_records) == 2
+
+    class FakeConnection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc_value, traceback):
+            return False
+
+        def execute(self, query, parameters):
+            raise RuntimeError("Simulated database failure")
+
+    class FakeEngine:
+        def __init__(self):
+            self.disposed = False
+
+        def begin(self):
+            return FakeConnection()
+
+        def dispose(self):
+            self.disposed = True
+
+    fake_engine = FakeEngine()
+
+    monkeypatch.setattr(
+        etl,
+        "create_engine",
+        lambda database_url: fake_engine,
+    )
+
+    with caplog.at_level(logging.ERROR, logger="open_meteo_etl"):
+        with pytest.raises(
+            RuntimeError,
+            match="Simulated database failure",
+        ):
+            etl.load(valid_records)
+
+    assert fake_engine.disposed
+    assert any(
+        "Failed to load records into PostgreSQL"
+        in record.message
+        for record in caplog.records
+    )

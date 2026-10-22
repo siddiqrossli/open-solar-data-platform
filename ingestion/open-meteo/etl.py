@@ -1,5 +1,8 @@
+
 import os
 import json
+import logging
+from logging.handlers import RotatingFileHandler
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -15,7 +18,7 @@ from sqlalchemy import create_engine, text
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
-# Load .env from the project root
+# Load environment variables from the project root.
 load_dotenv(PROJECT_ROOT / ".env")
 
 RAW_FILE = (
@@ -33,16 +36,54 @@ QUARANTINE_FILE = (
     / "invalid_weather_records.json"
 )
 
-# Read the connection string from the DATABASE_URL variable
 DATABASE_URL = os.getenv("DATABASE_URL")
 
+MALAYSIA_TIMEZONE = ZoneInfo("Asia/Kuala_Lumpur")
+
+
+# =========================================================
+# Logging configuration
+# =========================================================
+
+LOG_DIR = PROJECT_ROOT / "logs"
+LOG_DIR.mkdir(parents=True, exist_ok=True)
+
+LOG_FILE = LOG_DIR / "etl.log"
+
+logger = logging.getLogger("open_meteo_etl")
+logger.setLevel(logging.INFO)
+logger.propagate = False
+
+if not logger.handlers:
+    formatter = logging.Formatter(
+        "%(asctime)s | %(levelname)s | %(name)s | %(message)s"
+    )
+
+    console_handler = logging.StreamHandler()
+    console_handler.setFormatter(formatter)
+
+    file_handler = RotatingFileHandler(
+        LOG_FILE,
+        maxBytes=1_000_000,
+        backupCount=3,
+        encoding="utf-8",
+    )
+    file_handler.setFormatter(formatter)
+
+    logger.addHandler(console_handler)
+    logger.addHandler(file_handler)
+
+
 if not DATABASE_URL:
+    logger.error(
+        "DATABASE_URL is missing. "
+        "Ensure your .env file exists in the project root."
+    )
     raise ValueError(
         "DATABASE_URL is missing. "
         "Ensure your .env file exists in the project root."
     )
 
-MALAYSIA_TIMEZONE = ZoneInfo("Asia/Kuala_Lumpur")
 
 # =========================================================
 # Data validation model
@@ -73,7 +114,7 @@ class WeatherRecord(BaseModel):
 def extract():
     """Read raw weather observations from the JSON file."""
 
-    print("Reading raw Open-Meteo data...")
+    logger.info("Reading raw Open-Meteo data from %s", RAW_FILE)
 
     if not RAW_FILE.exists():
         raise FileNotFoundError(
@@ -81,7 +122,10 @@ def extract():
         )
 
     with RAW_FILE.open("r", encoding="utf-8") as file:
-        return json.load(file)
+        data = json.load(file)
+
+    logger.info("Raw Open-Meteo data loaded successfully.")
+    return data
 
 
 # =========================================================
@@ -197,6 +241,13 @@ def validate(records):
                 "error": str(error),
             })
 
+    if invalid_records:
+        logger.warning(
+            "Validation rejected %s out of %s records.",
+            len(invalid_records),
+            len(records),
+        )
+
     return valid_records, invalid_records
 
 
@@ -208,7 +259,7 @@ def quarantine_invalid_records(invalid_records):
     """Save invalid records and their validation errors to JSON."""
 
     if not invalid_records:
-        print("No invalid records to quarantine.")
+        logger.info("No invalid records to quarantine.")
         return
 
     QUARANTINE_FILE.parent.mkdir(
@@ -216,8 +267,8 @@ def quarantine_invalid_records(invalid_records):
         exist_ok=True,
     )
 
-    # This initial implementation replaces the previous
-    # quarantine file on each run.
+    # This implementation replaces the previous quarantine
+    # file on each run.
     with QUARANTINE_FILE.open(
         "w",
         encoding="utf-8",
@@ -229,9 +280,10 @@ def quarantine_invalid_records(invalid_records):
             default=str,
         )
 
-    print(
-        f"Quarantined {len(invalid_records)} invalid records "
-        f"to {QUARANTINE_FILE}"
+    logger.warning(
+        "Quarantined %s invalid records to %s",
+        len(invalid_records),
+        QUARANTINE_FILE,
     )
 
 
@@ -243,7 +295,7 @@ def load(records):
     """Insert new observations or update existing observations."""
 
     if not records:
-        print("No valid records to load.")
+        logger.warning("No valid records to load.")
         return
 
     engine = create_engine(DATABASE_URL)
@@ -295,19 +347,29 @@ def load(records):
     """)
 
     try:
+        logger.info(
+            "Loading %s validated records into PostgreSQL.",
+            len(records),
+        )
+
         with engine.begin() as connection:
             for record in records:
                 connection.execute(
                     upsert_query,
                     record.model_dump(),
                 )
+
+        logger.info(
+            "Processed %s records (inserted or updated).",
+            len(records),
+        )
+
+    except Exception:
+        logger.exception("Failed to load records into PostgreSQL.")
+        raise
+
     finally:
         engine.dispose()
-
-    print(
-        f"Processed {len(records)} records "
-        "(inserted or updated)."
-    )
 
 
 # =========================================================
@@ -315,71 +377,87 @@ def load(records):
 # =========================================================
 
 def main():
-    print("=" * 60)
-    print("OPEN-METEO ETL PIPELINE")
-    print("=" * 60)
+    """Run the complete Open-Meteo ETL pipeline."""
 
-    # Extract
-    data = extract()
+    logger.info("=" * 60)
+    logger.info("OPEN-METEO ETL PIPELINE STARTED")
+    logger.info("=" * 60)
 
-    # Transform
-    records = transform(data)
-    total_records = len(records)
+    try:
+        # Extract
+        data = extract()
 
-    print(f"Records extracted: {total_records}")
+        # Transform
+        records = transform(data)
+        total_records = len(records)
 
-    # Validate
-    valid_records, invalid_records = validate(records)
+        logger.info("Records extracted: %s", total_records)
 
-    valid_count = len(valid_records)
-    invalid_count = len(invalid_records)
+        # Validate
+        valid_records, invalid_records = validate(records)
 
-    validation_rate = (
-        valid_count / total_records * 100
-        if total_records > 0
-        else 0.0
-    )
+        valid_count = len(valid_records)
+        invalid_count = len(invalid_records)
 
-    print(f"Valid records: {valid_count}")
-    print(f"Invalid records: {invalid_count}")
-    print(f"Validation pass rate: {validation_rate:.2f}%")
-
-    # Measure completeness of key weather fields
-    quality_fields = [
-        "temperature_c",
-        "relative_humidity_pct",
-        "cloud_cover_pct",
-        "wind_speed_kmh",
-        "shortwave_radiation_w_m2",
-    ]
-
-    if valid_records:
-        total_values = len(valid_records) * len(quality_fields)
-
-        populated_values = sum(
-            getattr(record, field) is not None
-            for record in valid_records
-            for field in quality_fields
+        validation_rate = (
+            valid_count / total_records * 100
+            if total_records > 0
+            else 0.0
         )
 
-        completeness = (
-            populated_values / total_values * 100
+        logger.info("Valid records: %s", valid_count)
+        logger.info("Invalid records: %s", invalid_count)
+        logger.info(
+            "Validation pass rate: %.2f%%",
+            validation_rate,
         )
-    else:
-        completeness = 0.0
 
-    print(f"Key-field completeness: {completeness:.2f}%")
+        # Measure completeness of key weather fields
+        quality_fields = [
+            "temperature_c",
+            "relative_humidity_pct",
+            "cloud_cover_pct",
+            "wind_speed_kmh",
+            "shortwave_radiation_w_m2",
+        ]
 
-    # Quarantine invalid records
-    quarantine_invalid_records(invalid_records)
+        if valid_records:
+            total_values = len(valid_records) * len(quality_fields)
 
-    # Load valid records
-    if valid_records:
-        load(valid_records)
+            populated_values = sum(
+                getattr(record, field) is not None
+                for record in valid_records
+                for field in quality_fields
+            )
 
-    print("=" * 60)
-    print("PIPELINE COMPLETED")
-    print("=" * 60)
+            completeness = (
+                populated_values / total_values * 100
+            )
+        else:
+            completeness = 0.0
+
+        logger.info(
+            "Key-field completeness: %.2f%%",
+            completeness,
+        )
+
+        # Quarantine invalid records
+        quarantine_invalid_records(invalid_records)
+
+        # Load valid records
+        if valid_records:
+            load(valid_records)
+        else:
+            logger.warning(
+                "No valid records available; database load skipped."
+            )
+
+        logger.info("OPEN-METEO ETL PIPELINE COMPLETED")
+        logger.info("=" * 60)
+
+    except Exception:
+        logger.exception("OPEN-METEO ETL PIPELINE FAILED.")
+        raise
 
 
 if __name__ == "__main__":
