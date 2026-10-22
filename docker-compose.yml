@@ -1,0 +1,28 @@
+services:
+  postgres:
+    image: postgres:17
+    container_name: solar-postgres
+
+    environment:
+      POSTGRES_DB: solar_platform
+      POSTGRES_USER: solar_user
+      POSTGRES_PASSWORD: solar_password
+
+    ports:
+      - "5432:5432"
+
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U solar_user -d solar_platform"
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  postgres_data:
