@@ -6,12 +6,14 @@ datasources:
     type: postgres
     access: proxy
     url: $POSTGRES_ADDR
-    database: solar_platform
     # Read-only role created by database/02_grafana_reader.sh
     user: grafana_reader
     secureJsonData:
       password: $GRAFANA_DB_PASSWORD
     jsonData:
+      # Grafana 13 reads the database name only from jsonData; the old top-level
+      # "database" field left panels failing with "no default database configured".
+      database: solar_platform
       sslmode: disable
       maxOpenConns: 5
       maxIdleConns: 2
