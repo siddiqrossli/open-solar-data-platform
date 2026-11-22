@@ -1,39 +1,43 @@
+# Secrets come from .env (copy .env.example). Compose refuses to start if one is missing.
+# Only the "public" profile (Caddy on 80/443) is reachable from the internet; every other
+# port is bound to 127.0.0.1 so it is reachable only on the host or through an SSH tunnel.
+x-db-url: &database_url postgresql+psycopg://solar_user:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/solar_platform
+x-amqp-url: &rabbitmq_url amqp://solar_user:${RABBITMQ_PASSWORD:?set RABBITMQ_PASSWORD in .env}@rabbitmq:5672/
+
 services:
   postgres:
-    image: postgres:17
+    image: postgres:17.12
     container_name: solar-postgres
     restart: unless-stopped
     environment:
       POSTGRES_DB: solar_platform
       POSTGRES_USER: solar_user
-      POSTGRES_PASSWORD: solar_password
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      GRAFANA_DB_PASSWORD: ${GRAFANA_DB_PASSWORD:?set GRAFANA_DB_PASSWORD in .env}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./database/schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
+      - ./database/02_grafana_reader.sh:/docker-entrypoint-initdb.d/02_grafana_reader.sh:ro
     healthcheck:
-      test:
-        [
-          "CMD-SHELL",
-          "pg_isready -U solar_user -d solar_platform"
-        ]
+      test: ["CMD-SHELL", "pg_isready -U solar_user -d solar_platform"]
       interval: 5s
       timeout: 5s
       retries: 5
 
   rabbitmq:
-    image: rabbitmq:3-management
+    image: rabbitmq:3.13.7-management
     container_name: solar-rabbitmq
     restart: unless-stopped
     command: sh -c "rabbitmq-plugins enable --offline rabbitmq_mqtt && rabbitmq-server"
     environment:
       RABBITMQ_DEFAULT_USER: solar_user
-      RABBITMQ_DEFAULT_PASS: solar_password
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?set RABBITMQ_PASSWORD in .env}
     ports:
-      - "5672:5672"     # AMQP messaging protocol
-      - "1883:1883"     # MQTT protocol for IoT sensors
-      - "15672:15672"   # RabbitMQ Management Web UI
+      - "127.0.0.1:5672:5672"     # AMQP messaging protocol
+      - "127.0.0.1:1883:1883"     # MQTT protocol for IoT sensors
+      - "127.0.0.1:15672:15672"   # RabbitMQ Management Web UI
     volumes:
       - rabbitmq_data:/var/lib/rabbitmq
     healthcheck:
@@ -43,15 +47,21 @@ services:
       retries: 5
 
   grafana:
-    image: grafana/grafana:latest
+    image: grafana/grafana:13.2.6
     container_name: solar-grafana
     restart: unless-stopped
     environment:
       - GF_SECURITY_ADMIN_USER=admin
-      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:?set GRAFANA_ADMIN_PASSWORD in .env}
       - GF_USERS_ALLOW_SIGN_UP=false
+      # Public, read-only dashboard: anonymous visitors are Viewers; the datasource
+      # logs in as grafana_reader, which can only SELECT.
+      - GF_AUTH_ANONYMOUS_ENABLED=true
+      - GF_AUTH_ANONYMOUS_ORG_ROLE=Viewer
+      - GF_SERVER_ROOT_URL=${GRAFANA_ROOT_URL:-http://localhost:3001}
+      - GRAFANA_DB_PASSWORD=${GRAFANA_DB_PASSWORD:?set GRAFANA_DB_PASSWORD in .env}
     ports:
-      - "3001:3000"
+      - "127.0.0.1:3001:3000"
     volumes:
       - grafana_data:/var/lib/grafana
       - ./grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
@@ -61,29 +71,41 @@ services:
       postgres:
         condition: service_healthy
 
+  # One-shot: (re)import the alert workflow from git and publish (activate) it before n8n starts.
+  n8n-import:
+    image: n8nio/n8n:2.48.7
+    container_name: solar-n8n-import
+    restart: "no"
+    entrypoint: ["sh", "-c", "n8n import:workflow --input=/data/workflows/solar_pipeline_workflow.json && n8n publish:workflow --id=OpenSolarAlerts1"]
+    environment:
+      - GENERIC_TIMEZONE=Asia/Kuala_Lumpur
+      - TZ=Asia/Kuala_Lumpur
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - ./n8n/workflows:/data/workflows:ro
+
   n8n:
-    image: n8nio/n8n:latest
+    image: n8nio/n8n:2.48.7
     container_name: solar-n8n
     restart: unless-stopped
     environment:
-      - N8N_BASIC_AUTH_ACTIVE=false
-      - N8N_SECURE_COOKIE=false
+      - N8N_SECURE_COOKIE=false   # only reachable on 127.0.0.1 (SSH tunnel), never public
+      - N8N_LISTEN_ADDRESS=0.0.0.0  # default "::" crashes n8n on hosts without IPv6
       - GENERIC_TIMEZONE=Asia/Kuala_Lumpur
       - TZ=Asia/Kuala_Lumpur
-      # Let workflow expressions read the alert channel settings below via $env
+      # Let workflow expressions read the Telegram settings below via $env
       - N8N_BLOCK_ENV_ACCESS_IN_NODE=false
-      # Alert channels (set in .env; leave blank to disable a channel)
-      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
-      - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID:-}
-      - SLACK_WEBHOOK_URL=${SLACK_WEBHOOK_URL:-}
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:?set TELEGRAM_BOT_TOKEN in .env}
+      - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID:?set TELEGRAM_CHAT_ID in .env}
     ports:
-      - "5678:5678"
+      - "127.0.0.1:5678:5678"
     volumes:
       - n8n_data:/home/node/.n8n
-      - ./n8n/workflows:/data/workflows
     depends_on:
-      - postgres
-      - rabbitmq
+      n8n-import:
+        condition: service_completed_successfully
+      api:
+        condition: service_started
 
   worker:
     build:
@@ -92,10 +114,26 @@ services:
     container_name: solar-pipeline-worker
     restart: unless-stopped
     environment:
-      - DATABASE_URL=postgresql+psycopg://solar_user:solar_password@postgres:5432/solar_platform
-      - RABBITMQ_URL=amqp://solar_user:solar_password@rabbitmq:5672/
-      - POLL_INTERVAL_SECONDS=60
-      - PREDICT_INTERVAL_SECONDS=3600
+      DATABASE_URL: *database_url
+      RABBITMQ_URL: *rabbitmq_url
+      POLL_INTERVAL_SECONDS: "60"
+      PREDICT_INTERVAL_SECONDS: "3600"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
+  consumer:
+    build:
+      context: .
+      dockerfile: Dockerfile.worker
+    container_name: solar-consumer
+    restart: unless-stopped
+    command: ["python", "ingestion/open-meteo/consumer.py"]
+    environment:
+      DATABASE_URL: *database_url
+      RABBITMQ_URL: *rabbitmq_url
     depends_on:
       postgres:
         condition: service_healthy
@@ -109,18 +147,36 @@ services:
     container_name: solar-api
     restart: unless-stopped
     environment:
-      - DATABASE_URL=postgresql+psycopg://solar_user:solar_password@postgres:5432/solar_platform
-      - RABBITMQ_URL=amqp://solar_user:solar_password@rabbitmq:5672/
+      DATABASE_URL: *database_url
+      RABBITMQ_URL: *rabbitmq_url
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     depends_on:
       postgres:
         condition: service_healthy
       rabbitmq:
         condition: service_healthy
 
+  caddy:
+    image: caddy:2.11.9
+    container_name: solar-caddy
+    profiles: ["public"]
+    restart: unless-stopped
+    environment:
+      - PUBLIC_HOST=${PUBLIC_HOST:-}   # required by the public profile; Caddy exits if empty
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+    depends_on:
+      - grafana
+      - api
+
 volumes:
   postgres_data:
   rabbitmq_data:
   grafana_data:
   n8n_data:
+  caddy_data:

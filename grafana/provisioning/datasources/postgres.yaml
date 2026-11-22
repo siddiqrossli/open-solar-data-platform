@@ -7,9 +7,10 @@ datasources:
     access: proxy
     url: postgres:5432
     database: solar_platform
-    user: solar_user
+    # Read-only role created by database/02_grafana_reader.sh
+    user: grafana_reader
     secureJsonData:
-      password: solar_password
+      password: $GRAFANA_DB_PASSWORD
     jsonData:
       sslmode: disable
       maxOpenConns: 5
@@ -17,4 +18,4 @@ datasources:
       connMaxLifetime: 14400
       postgresVersion: 1700
     isDefault: true
-    editable: true
+    editable: false

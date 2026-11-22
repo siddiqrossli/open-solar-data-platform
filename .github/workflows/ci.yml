@@ -28,6 +28,9 @@ jobs:
   test:
     name: Tests (pytest, Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
+    env:
+      # etl.py refuses to import without it; tests never connect to it.
+      DATABASE_URL: postgresql+psycopg://ci:ci@localhost:5432/ci
     strategy:
       fail-fast: false
       matrix:
@@ -54,7 +57,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: docker compose config
-        run: docker compose config --quiet
+        env:
+          POSTGRES_PASSWORD: ci
+          RABBITMQ_PASSWORD: ci
+          GRAFANA_ADMIN_PASSWORD: ci
+          GRAFANA_DB_PASSWORD: ci
+          TELEGRAM_BOT_TOKEN: ci
+          TELEGRAM_CHAT_ID: ci
+          PUBLIC_HOST: ci.example.com
+        run: docker compose --profile public config --quiet
       - name: n8n workflow + Grafana dashboard are valid JSON
         run: |
           python -m json.tool n8n/workflows/solar_pipeline_workflow.json > /dev/null

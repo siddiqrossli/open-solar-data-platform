@@ -83,38 +83,41 @@ The pipeline processes hourly solar and weather observations:
 
 ### 2. Configure Environment
 
-Copy `.env.example` to `.env`:
+Copy `.env.example` to `.env` and replace every `change-me` and the Telegram values. Docker Compose refuses to start while a required value is missing.
 
 ```powershell
 cp .env.example .env
 ```
 
-Ensure `.env` contains:
-```ini
-DATABASE_URL=postgresql+psycopg://solar_user:solar_password@localhost:5432/solar_platform
-RABBITMQ_URL=amqp://solar_user:solar_password@localhost:5672/
-RABBITMQ_QUEUE=solar_weather_raw
-```
-
-### 3. Start Infrastructure with Docker Compose
-
-Spin up PostgreSQL, RabbitMQ, Grafana, and n8n:
+### 3. Start the Platform with Docker Compose
 
 ```powershell
-docker compose up -d
+docker compose up -d --build
+```
+
+This starts PostgreSQL, RabbitMQ, the live worker (Open-Meteo -> RabbitMQ every 60 s), the consumer (RabbitMQ -> validation -> PostgreSQL), the API, Grafana and n8n. A one-shot `n8n-import` container imports and activates the alert workflow from `n8n/workflows/` on every start.
+
+**Upgrading an existing local volume:** the read-only `grafana_reader` role is created only when the Postgres volume is first initialised. If your volume already existed, create it once with:
+
+```powershell
+docker compose exec postgres bash /docker-entrypoint-initdb.d/02_grafana_reader.sh
 ```
 
 ### 4. Access Platform Web Consoles
 
+All ports are bound to `127.0.0.1` only. On a server, reach RabbitMQ, n8n and PostgreSQL through an SSH tunnel; only Grafana and the API are published (via Caddy, see [Deploy for free](#deploy-for-free-247)).
+
 | Service | URL | Credentials | Purpose |
 | :--- | :--- | :--- | :--- |
-| **Grafana Dashboard** | `http://localhost:3000` | `admin` / `admin` | Real-time solar charts, irradiance profiles, and data quality metrics |
-| **RabbitMQ Management** | `http://localhost:15672` | `solar_user` / `solar_password` | Monitor message queues, message delivery rates, and consumer health |
-| **n8n Automation** | `http://localhost:5678` | None | Visual low-code workflow pipeline and alert triggers |
+| **Grafana Dashboard** | `http://localhost:3001` | anonymous read-only, or `admin` / `GRAFANA_ADMIN_PASSWORD` | Real-time solar charts, irradiance profiles, and data quality metrics |
+| **RabbitMQ Management** | `http://localhost:15672` | `solar_user` / `RABBITMQ_PASSWORD` | Monitor message queues, message delivery rates, and consumer health |
+| **n8n Automation** | `http://localhost:5678` | create the owner account on first visit | Visual workflow pipeline and Telegram alerts |
 | **Solar REST API** | `http://localhost:8000/docs` | None | Latest observations, 72h PV forecast, health |
-| **PostgreSQL** | `localhost:5432` | `solar_user` / `solar_password` | Direct SQL database queries |
+| **PostgreSQL** | `localhost:5432` | `solar_user` / `POSTGRES_PASSWORD` | Direct SQL database queries |
 
-### 5. Run the Ingestion Producer & Consumer
+### 5. (Optional) Run the Producer & Consumer by Hand
+
+Docker Compose already runs both continuously. For a demo from the host, set `DATABASE_URL` and `RABBITMQ_URL` in `.env` to your passwords, then:
 
 #### Step A: Publish data to RabbitMQ
 ```powershell
@@ -132,7 +135,7 @@ docker compose up -d
 
 ## Automated Tests
 
-Run the full automated test suite (35 unit and integration tests):
+Run the full automated test suite (41 unit and integration tests):
 
 ```powershell
 .\.venv\Scripts\python -m pytest tests/ -v
@@ -176,29 +179,30 @@ The `api` service in Docker Compose serves on port 8000 (interactive docs at `ht
 | :--- | :--- |
 | `GET /api/v1/observations/latest?source=open-meteo` | Most recent observation at or before now (GHI/DNI/DHI, temperature, humidity, cloud, wind), timestamps in `Asia/Kuala_Lumpur`. 404 if the table is empty. |
 | `GET /api/v1/forecast/pv?hours=72&model_name=...` | Hourly `predicted_pv_power_kw` from `solar_predictions` for the next `hours` (1–168, default 72) starting at the current hour, plus `total_energy_kwh`, `peak_power_kw` and `peak_time`. Defaults to the most recently run model. |
-| `GET /api/v1/health` | Probes PostgreSQL (`SELECT 1`) and RabbitMQ (AMQP connect). 200 when both are up, 503 with per-component detail otherwise. |
+| `GET /api/v1/health` | Probes PostgreSQL (`SELECT 1`), RabbitMQ (AMQP connect) and ingestion freshness (newest `ingested_at` younger than `MAX_DATA_AGE_SECONDS`, default 600). 200 when all pass, 503 with per-component detail otherwise. |
 
 ---
 
-## Forecast Alerts (Telegram / Slack)
+## Telegram Alerts
 
-The n8n workflow (`n8n/workflows/solar_pipeline_workflow.json`) evaluates every hourly Open-Meteo fetch and sends a plain-text alert when:
+The n8n workflow (`n8n/workflows/solar_pipeline_workflow.json`) runs hourly and sends a plain-text Telegram message when:
 
 - **Severe cloud attenuation**: 3 or more consecutive daylight hours with cloud cover ≥ 80% and GHI at least 70% below a clear-sky proxy (1000 W/m² × solar elevation proxy).
 - **High heat derating**: any daylight hour where `γ × (T − 25) ≥ 3.6%` (ambient ≥ 34 °C with γ = 0.004), matching `ml/predict.py`.
 - **Ingestion failure**: Open-Meteo is unreachable or returns no hourly records (CRITICAL).
+- **Platform unhealthy**: `/api/v1/health` returns 503 (database, broker, or no new data for 10 minutes) or the API does not answer (CRITICAL).
 
-Thresholds live in the `CFG` block at the top of the *Evaluate Solar KPIs & Forecast Risk* node.
+Each forecast risk is sent once: the workflow remembers which forecast hours it already alerted (workflow static data, which n8n keeps only for the active workflow, not for manual test runs). A window is sent again only if it gains new hours. Health alerts repeat every hour until the platform recovers.
 
-To enable a channel, set these in `.env` (blank disables it), then recreate n8n with `docker compose up -d n8n`:
+Thresholds live in the `CFG` block at the top of the *Evaluate Solar KPIs & Forecast Risk* node. Set `TELEGRAM_BOT_TOKEN` (from @BotFather) and `TELEGRAM_CHAT_ID` in `.env`; the workflow is imported and activated automatically on `docker compose up`.
 
-```env
-TELEGRAM_BOT_TOKEN=123456:ABC...   # from @BotFather
-TELEGRAM_CHAT_ID=123456789         # your chat or group id
-SLACK_WEBHOOK_URL=https://hooks.slack.com/services/...
-```
+---
 
-Then import the workflow in n8n (*Workflows → Import from File*, the file is mounted at `/data/workflows/solar_pipeline_workflow.json`) and activate it.
+## Deploy for free (24/7)
+
+See [deploy/DEPLOY.md](deploy/DEPLOY.md): Oracle Cloud Always Free ARM VM, Caddy with free HTTPS on `<ip>.sslip.io`, a public read-only Grafana dashboard and API, everything else private.
+
+Weather data by [Open-Meteo.com](https://open-meteo.com/) (CC BY 4.0). The free API is for non-commercial use, 10,000 calls/day; this platform uses about 1,500.
 
 ---
 
@@ -207,5 +211,5 @@ Then import the workflow in n8n (*Workflows → Import from File*, the file is m
 1. **Architecture Explanation**: Walk through the decoupled producer-queue-consumer diagram.
 2. **RabbitMQ Live Demo**: Open `http://localhost:15672`, run `producer.py`, and show the message appearing in `solar_weather_raw`.
 3. **Consumer Execution**: Run `consumer.py` to demonstrate consumption, validation, quarantine checks, and PostgreSQL upsert.
-4. **Grafana Live Dashboard**: Open `http://localhost:3000` and present the interactive solar radiation profiles and weather correlations.
+4. **Grafana Live Dashboard**: Open `http://localhost:3001` and present the interactive solar radiation profiles and weather correlations.
 5. **n8n Workflow**: Open `http://localhost:5678` and demonstrate the visual automated schedule and alerting pipeline.
