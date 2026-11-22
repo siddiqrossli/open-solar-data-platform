@@ -2,18 +2,16 @@ services:
   postgres:
     image: postgres:17
     container_name: solar-postgres
-
+    restart: unless-stopped
     environment:
       POSTGRES_DB: solar_platform
       POSTGRES_USER: solar_user
       POSTGRES_PASSWORD: solar_password
-
     ports:
       - "5432:5432"
-
     volumes:
       - postgres_data:/var/lib/postgresql/data
-
+      - ./database/schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
     healthcheck:
       test:
         [
@@ -24,5 +22,105 @@ services:
       timeout: 5s
       retries: 5
 
+  rabbitmq:
+    image: rabbitmq:3-management
+    container_name: solar-rabbitmq
+    restart: unless-stopped
+    command: sh -c "rabbitmq-plugins enable --offline rabbitmq_mqtt && rabbitmq-server"
+    environment:
+      RABBITMQ_DEFAULT_USER: solar_user
+      RABBITMQ_DEFAULT_PASS: solar_password
+    ports:
+      - "5672:5672"     # AMQP messaging protocol
+      - "1883:1883"     # MQTT protocol for IoT sensors
+      - "15672:15672"   # RabbitMQ Management Web UI
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  grafana:
+    image: grafana/grafana:latest
+    container_name: solar-grafana
+    restart: unless-stopped
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_USERS_ALLOW_SIGN_UP=false
+    ports:
+      - "3001:3000"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./grafana/dashboards:/etc/grafana-dashboards:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  n8n:
+    image: n8nio/n8n:latest
+    container_name: solar-n8n
+    restart: unless-stopped
+    environment:
+      - N8N_BASIC_AUTH_ACTIVE=false
+      - N8N_SECURE_COOKIE=false
+      - GENERIC_TIMEZONE=Asia/Kuala_Lumpur
+      - TZ=Asia/Kuala_Lumpur
+      # Let workflow expressions read the alert channel settings below via $env
+      - N8N_BLOCK_ENV_ACCESS_IN_NODE=false
+      # Alert channels (set in .env; leave blank to disable a channel)
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
+      - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID:-}
+      - SLACK_WEBHOOK_URL=${SLACK_WEBHOOK_URL:-}
+    ports:
+      - "5678:5678"
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - ./n8n/workflows:/data/workflows
+    depends_on:
+      - postgres
+      - rabbitmq
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.worker
+    container_name: solar-pipeline-worker
+    restart: unless-stopped
+    environment:
+      - DATABASE_URL=postgresql+psycopg://solar_user:solar_password@postgres:5432/solar_platform
+      - RABBITMQ_URL=amqp://solar_user:solar_password@rabbitmq:5672/
+      - POLL_INTERVAL_SECONDS=60
+      - PREDICT_INTERVAL_SECONDS=3600
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    container_name: solar-api
+    restart: unless-stopped
+    environment:
+      - DATABASE_URL=postgresql+psycopg://solar_user:solar_password@postgres:5432/solar_platform
+      - RABBITMQ_URL=amqp://solar_user:solar_password@rabbitmq:5672/
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
 volumes:
   postgres_data:
+  rabbitmq_data:
+  grafana_data:
+  n8n_data:

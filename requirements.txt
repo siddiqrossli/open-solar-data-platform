@@ -5,3 +5,9 @@ psycopg[binary]
 pydantic
 python-dotenv
 pytest
+pika
+scikit-learn
+joblib
+fastapi
+uvicorn[standard]
+httpx

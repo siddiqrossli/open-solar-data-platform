@@ -1,0 +1,15 @@
+{
+  "training_timestamp": "2026-11-14T09:00:35.585096+00:00",
+  "training_samples": 1728,
+  "test_samples": 432,
+  "baseline_ridge": {
+    "r2_score": 0.9688,
+    "mae_w_m2": 31.05,
+    "rmse_w_m2": 47.82
+  },
+  "champion_gradient_boosting": {
+    "r2_score": 0.9988,
+    "mae_w_m2": 5.14,
+    "rmse_w_m2": 9.25
+  }
+}
