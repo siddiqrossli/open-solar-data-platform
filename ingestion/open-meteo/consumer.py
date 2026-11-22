@@ -101,8 +101,34 @@ class WeatherRecord(BaseModel):
 # Transformation & Validation
 # =========================================================
 
+def transform_current(payload: dict) -> dict:
+    """Transform the live 'current' block of an Open-Meteo payload into one record."""
+    current = payload["current"]
+    obs_time = datetime.fromisoformat(current["time"])
+    if obs_time.tzinfo is None:
+        obs_time = obs_time.replace(tzinfo=MALAYSIA_TIMEZONE)
+    return {
+        "observation_time": obs_time,
+        "latitude": payload["latitude"],
+        "longitude": payload["longitude"],
+        "temperature_c": current.get("temperature_2m"),
+        "relative_humidity_pct": current.get("relative_humidity_2m"),
+        "cloud_cover_pct": current.get("cloud_cover"),
+        "wind_speed_kmh": current.get("wind_speed_10m"),
+        "shortwave_radiation_w_m2": current.get("shortwave_radiation"),
+        "direct_radiation_w_m2": current.get("direct_radiation"),
+        "diffuse_radiation_w_m2": current.get("diffuse_radiation"),
+        "source": "open-meteo-live",
+    }
+
+
 def transform_payload(payload: dict) -> list[dict]:
-    """Transform raw Open-Meteo payload into a list of record dicts."""
+    """Transform raw Open-Meteo payload into a list of record dicts.
+
+    The live worker requests a 'current' block as well; it becomes one
+    'open-meteo-live' record ahead of the hourly 'open-meteo' records.
+    """
+    records = [transform_current(payload)] if "current" in payload else []
     hourly = payload["hourly"]
     timestamps = hourly["time"]
     temperatures = hourly.get("temperature_2m", [])
@@ -114,7 +140,6 @@ def transform_payload(payload: dict) -> list[dict]:
     direct = hourly.get("direct_radiation", [])
     diffuse = hourly.get("diffuse_radiation", [])
 
-    records = []
     for i in range(len(timestamps)):
         obs_time = datetime.fromisoformat(timestamps[i])
         if obs_time.tzinfo is None:
@@ -243,7 +268,8 @@ def load_to_postgres(records: list[WeatherRecord], database_url: str = DATABASE_
             wind_speed_kmh = EXCLUDED.wind_speed_kmh,
             shortwave_radiation_w_m2 = EXCLUDED.shortwave_radiation_w_m2,
             direct_radiation_w_m2 = EXCLUDED.direct_radiation_w_m2,
-            diffuse_radiation_w_m2 = EXCLUDED.diffuse_radiation_w_m2
+            diffuse_radiation_w_m2 = EXCLUDED.diffuse_radiation_w_m2,
+            ingested_at = CURRENT_TIMESTAMP
     """)
 
     try:
