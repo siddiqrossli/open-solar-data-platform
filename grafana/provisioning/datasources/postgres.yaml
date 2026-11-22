@@ -5,7 +5,7 @@ datasources:
     uid: PostgreSQL-Solar
     type: postgres
     access: proxy
-    url: postgres:5432
+    url: $POSTGRES_ADDR
     database: solar_platform
     # Read-only role created by database/02_grafana_reader.sh
     user: grafana_reader

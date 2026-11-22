@@ -65,7 +65,8 @@ jobs:
           TELEGRAM_BOT_TOKEN: ci
           TELEGRAM_CHAT_ID: ci
           PUBLIC_HOST: ci.example.com
-        run: docker compose --profile public config --quiet
+          COMPOSE_PROFILES: data,apps,public
+        run: docker compose config --quiet
       - name: n8n workflow + Grafana dashboard are valid JSON
         run: |
           python -m json.tool n8n/workflows/solar_pipeline_workflow.json > /dev/null
