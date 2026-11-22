@@ -200,7 +200,7 @@ Thresholds live in the `CFG` block at the top of the *Evaluate Solar KPIs & Fore
 
 ## Deploy for free (24/7)
 
-See [deploy/DEPLOY.md](deploy/DEPLOY.md): Azure for Students (no credit card), the stack split across two free 1 GB VMs with Compose profiles, Caddy with free HTTPS on `<ip>.sslip.io`, a public read-only Grafana dashboard and API, everything else private.
+See [deploy/DEPLOY.md](deploy/DEPLOY.md): one Azure for Students B1ms VM (no credit card; paid from the student credit), Caddy with free HTTPS on `<ip>.sslip.io`, a public read-only Grafana dashboard and API, everything else private. Compose profiles (`data`, `apps`, `public`) also allow splitting the stack across two smaller VMs.
 
 Weather data by [Open-Meteo.com](https://open-meteo.com/) (CC BY 4.0). The free API is for non-commercial use, 10,000 calls/day; this platform uses about 1,500.
 
