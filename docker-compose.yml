@@ -1,11 +1,19 @@
 # Secrets come from .env (copy .env.example). Compose refuses to start if one is missing.
-# Only the "public" profile (Caddy on 80/443) is reachable from the internet; every other
-# port is bound to 127.0.0.1 so it is reachable only on the host or through an SSH tunnel.
+#
+# Profiles split the stack so it can run on two small VMs (see deploy/DEPLOY.md):
+#   data   : postgres, rabbitmq, worker, consumer, api
+#   apps   : grafana, n8n
+#   public : caddy on 80/443, the only thing reachable from the internet
+# On one machine run data and apps together: COMPOSE_PROFILES=data,apps (.env.example default).
+#
+# Ports are bound to 127.0.0.1. The three the other VM needs (postgres, api, grafana)
+# bind to PRIVATE_BIND instead, which is set to the VM's private network IP when split.
 x-db-url: &database_url postgresql+psycopg://solar_user:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/solar_platform
 x-amqp-url: &rabbitmq_url amqp://solar_user:${RABBITMQ_PASSWORD:?set RABBITMQ_PASSWORD in .env}@rabbitmq:5672/
 
 services:
   postgres:
+    profiles: ["data"]
     image: postgres:17.12
     container_name: solar-postgres
     restart: unless-stopped
@@ -15,7 +23,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
       GRAFANA_DB_PASSWORD: ${GRAFANA_DB_PASSWORD:?set GRAFANA_DB_PASSWORD in .env}
     ports:
-      - "127.0.0.1:5432:5432"
+      - "${PRIVATE_BIND:-127.0.0.1}:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./database/schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
@@ -27,6 +35,7 @@ services:
       retries: 5
 
   rabbitmq:
+    profiles: ["data"]
     image: rabbitmq:3.13.7-management
     container_name: solar-rabbitmq
     restart: unless-stopped
@@ -47,6 +56,7 @@ services:
       retries: 5
 
   grafana:
+    profiles: ["apps"]
     image: grafana/grafana:13.2.6
     container_name: solar-grafana
     restart: unless-stopped
@@ -60,8 +70,10 @@ services:
       - GF_AUTH_ANONYMOUS_ORG_ROLE=Viewer
       - GF_SERVER_ROOT_URL=${GRAFANA_ROOT_URL:-http://localhost:3001}
       - GRAFANA_DB_PASSWORD=${GRAFANA_DB_PASSWORD:?set GRAFANA_DB_PASSWORD in .env}
+      # host:port of PostgreSQL as seen from the grafana container
+      - POSTGRES_ADDR=${POSTGRES_ADDR:-postgres:5432}
     ports:
-      - "127.0.0.1:3001:3000"
+      - "${PRIVATE_BIND:-127.0.0.1}:3001:3000"
     volumes:
       - grafana_data:/var/lib/grafana
       - ./grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
@@ -70,9 +82,11 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+        required: false   # on the data VM when split
 
   # One-shot: (re)import the alert workflow from git and publish (activate) it before n8n starts.
   n8n-import:
+    profiles: ["apps"]
     image: n8nio/n8n:2.48.7
     container_name: solar-n8n-import
     restart: "no"
@@ -85,6 +99,7 @@ services:
       - ./n8n/workflows:/data/workflows:ro
 
   n8n:
+    profiles: ["apps"]
     image: n8nio/n8n:2.48.7
     container_name: solar-n8n
     restart: unless-stopped
@@ -97,6 +112,8 @@ services:
       - N8N_BLOCK_ENV_ACCESS_IN_NODE=false
       - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:?set TELEGRAM_BOT_TOKEN in .env}
       - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID:?set TELEGRAM_CHAT_ID in .env}
+      # Base URL of the REST API as seen from the n8n container (health alerts)
+      - PLATFORM_API_URL=${PLATFORM_API_URL:-http://api:8000}
     ports:
       - "127.0.0.1:5678:5678"
     volumes:
@@ -106,8 +123,10 @@ services:
         condition: service_completed_successfully
       api:
         condition: service_started
+        required: false   # on the data VM when split
 
   worker:
+    profiles: ["data"]
     build:
       context: .
       dockerfile: Dockerfile.worker
@@ -125,6 +144,7 @@ services:
         condition: service_healthy
 
   consumer:
+    profiles: ["data"]
     build:
       context: .
       dockerfile: Dockerfile.worker
@@ -141,6 +161,7 @@ services:
         condition: service_healthy
 
   api:
+    profiles: ["data"]
     build:
       context: .
       dockerfile: Dockerfile.api
@@ -150,7 +171,7 @@ services:
       DATABASE_URL: *database_url
       RABBITMQ_URL: *rabbitmq_url
     ports:
-      - "127.0.0.1:8000:8000"
+      - "${PRIVATE_BIND:-127.0.0.1}:8000:8000"
     depends_on:
       postgres:
         condition: service_healthy
@@ -164,6 +185,8 @@ services:
     restart: unless-stopped
     environment:
       - PUBLIC_HOST=${PUBLIC_HOST:-}   # required by the public profile; Caddy exits if empty
+      # host:port of Grafana as seen from the caddy container
+      - GRAFANA_UPSTREAM=${GRAFANA_UPSTREAM:-grafana:3000}
     ports:
       - "80:80"
       - "443:443"
@@ -171,8 +194,11 @@ services:
       - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
     depends_on:
-      - grafana
-      - api
+      grafana:
+        condition: service_started
+        required: false   # on the apps VM when split
+      api:
+        condition: service_started
 
 volumes:
   postgres_data:

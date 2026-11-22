@@ -105,7 +105,7 @@ docker compose exec postgres bash /docker-entrypoint-initdb.d/02_grafana_reader.
 
 ### 4. Access Platform Web Consoles
 
-All ports are bound to `127.0.0.1` only. On a server, reach RabbitMQ, n8n and PostgreSQL through an SSH tunnel; only Grafana and the API are published (via Caddy, see [Deploy for free](#deploy-for-free-247)).
+`.env.example` sets `COMPOSE_PROFILES=data,apps`, which runs the whole stack on one machine. All ports are bound to `127.0.0.1` only. On a server, reach RabbitMQ, n8n and PostgreSQL through an SSH tunnel; only Grafana and the API are published (via Caddy, see [Deploy for free](#deploy-for-free-247)).
 
 | Service | URL | Credentials | Purpose |
 | :--- | :--- | :--- | :--- |
@@ -200,7 +200,7 @@ Thresholds live in the `CFG` block at the top of the *Evaluate Solar KPIs & Fore
 
 ## Deploy for free (24/7)
 
-See [deploy/DEPLOY.md](deploy/DEPLOY.md): Oracle Cloud Always Free ARM VM, Caddy with free HTTPS on `<ip>.sslip.io`, a public read-only Grafana dashboard and API, everything else private.
+See [deploy/DEPLOY.md](deploy/DEPLOY.md): Azure for Students (no credit card), the stack split across two free 1 GB VMs with Compose profiles, Caddy with free HTTPS on `<ip>.sslip.io`, a public read-only Grafana dashboard and API, everything else private.
 
 Weather data by [Open-Meteo.com](https://open-meteo.com/) (CC BY 4.0). The free API is for non-commercial use, 10,000 calls/day; this platform uses about 1,500.
 

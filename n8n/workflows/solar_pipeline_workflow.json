@@ -179,7 +179,7 @@
     },
     {
       "parameters": {
-        "url": "http://api:8000/api/v1/health",
+        "url": "={{ $env.PLATFORM_API_URL }}/api/v1/health",
         "options": {
           "timeout": 15000,
           "response": {

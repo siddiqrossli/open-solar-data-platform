@@ -6,7 +6,7 @@
 # Grafana dashboard (anonymous visitors are read-only Viewers)
 {$PUBLIC_HOST} {
 	encode gzip
-	reverse_proxy grafana:3000
+	reverse_proxy {$GRAFANA_UPSTREAM}
 }
 
 # Read-only REST API and its /docs
