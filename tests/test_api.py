@@ -19,11 +19,13 @@ from api.repository import SolarRepository, get_repository  # noqa: E402
 
 
 class FakeRepository:
-    def __init__(self, observation=None, forecast_rows=None, db_error=None, broker_error=None):
+    def __init__(self, observation=None, forecast_rows=None, db_error=None, broker_error=None,
+                 stale_error=None):
         self.observation = observation
         self.forecast_rows = forecast_rows or []
         self.db_error = db_error
         self.broker_error = broker_error
+        self.stale_error = stale_error
         self.forecast_calls = []
         self.observation_calls = []
 
@@ -42,6 +44,10 @@ class FakeRepository:
     def check_broker(self):
         if self.broker_error:
             raise self.broker_error
+
+    def check_data_freshness(self):
+        if self.stale_error:
+            raise self.stale_error
 
 
 @pytest.fixture
@@ -185,6 +191,36 @@ def test_health_ok_when_all_dependencies_up(client_with):
     assert body["status"] == "ok"
     assert body["components"]["database"]["status"] == "ok"
     assert body["components"]["broker"]["status"] == "ok"
+    assert body["components"]["ingestion"]["status"] == "ok"
+
+
+def test_health_503_when_ingestion_stale(client_with):
+    repo = FakeRepository(stale_error=RuntimeError("Last observation ingested 900s ago."))
+    resp = client_with(repo).get("/api/v1/health")
+    body = resp.json()
+    assert resp.status_code == 503
+    assert body["components"]["ingestion"]["status"] == "error"
+    assert "900s ago" in body["components"]["ingestion"]["detail"]
+
+
+def _repo_with_last_ingested(value):
+    engine = MagicMock()
+    engine.connect.return_value.__enter__.return_value.execute.return_value.scalar.return_value = value
+    return SolarRepository(engine=engine, rabbitmq_url="amqp://x", timeout_seconds=1)
+
+
+def test_repository_freshness_passes_for_recent_row():
+    _repo_with_last_ingested(datetime.now(timezone.utc) - timedelta(seconds=30)).check_data_freshness()
+
+
+def test_repository_freshness_fails_for_old_row():
+    with pytest.raises(RuntimeError, match="ingested"):
+        _repo_with_last_ingested(datetime.now(timezone.utc) - timedelta(hours=1)).check_data_freshness()
+
+
+def test_repository_freshness_fails_for_empty_table():
+    with pytest.raises(RuntimeError, match="No observations"):
+        _repo_with_last_ingested(None).check_data_freshness()
 
 
 def test_health_503_when_broker_down(client_with):

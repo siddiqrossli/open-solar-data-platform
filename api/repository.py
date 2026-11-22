@@ -1,6 +1,6 @@
 """Data access for the API: PostgreSQL queries and dependency health probes."""
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 
 import pika
@@ -50,6 +50,9 @@ PV_FORECAST_SQL = text("""
 """)
 
 
+LAST_INGESTED_SQL = text("SELECT max(ingested_at) FROM weather_observations")
+
+
 class SolarRepository:
     """Thin query layer. Injected into routes so tests can swap in a fake."""
 
@@ -59,6 +62,7 @@ class SolarRepository:
         self._engine = engine
         self._rabbitmq_url = rabbitmq_url or settings.rabbitmq_url
         self._timeout = timeout_seconds or settings.health_timeout_seconds
+        self._max_data_age = timedelta(seconds=settings.max_data_age_seconds)
 
     @property
     def engine(self) -> Engine:
@@ -84,6 +88,16 @@ class SolarRepository:
     def check_database(self) -> None:
         with self.engine.connect() as conn:
             conn.execute(text("SELECT 1"))
+
+    def check_data_freshness(self) -> None:
+        """Fail if the worker -> queue -> consumer pipeline has stopped writing rows."""
+        with self.engine.connect() as conn:
+            last_ingested = conn.execute(LAST_INGESTED_SQL).scalar()
+        if last_ingested is None:
+            raise RuntimeError("No observations ingested yet.")
+        age = datetime.now(timezone.utc) - last_ingested
+        if age > self._max_data_age:
+            raise RuntimeError(f"Last observation ingested {int(age.total_seconds())}s ago.")
 
     def check_broker(self) -> None:
         params = pika.URLParameters(self._rabbitmq_url)

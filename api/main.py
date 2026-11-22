@@ -123,10 +123,11 @@ def _probe(check) -> ComponentHealth:
 @app.get("/api/v1/health", response_model=HealthReport, tags=["health"],
          responses={503: {"model": HealthReport, "description": "A dependency is unreachable"}})
 def health(repo: SolarRepository = Depends(get_repository)):
-    """Checks PostgreSQL and RabbitMQ connectivity. Returns 503 if either is down."""
+    """Checks PostgreSQL, RabbitMQ and that new data is still arriving. Returns 503 if any fails."""
     components = {
         "database": _probe(repo.check_database),
         "broker": _probe(repo.check_broker),
+        "ingestion": _probe(repo.check_data_freshness),
     }
     healthy = all(c.status == "ok" for c in components.values())
     report = HealthReport(

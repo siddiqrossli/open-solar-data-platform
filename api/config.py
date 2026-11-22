@@ -19,6 +19,7 @@ class Settings:
     database_url: str
     rabbitmq_url: str
     health_timeout_seconds: float
+    max_data_age_seconds: int
 
 
 @lru_cache
@@ -33,4 +34,6 @@ def get_settings() -> Settings:
             "amqp://solar_user:solar_password@localhost:5672/",
         ),
         health_timeout_seconds=float(os.getenv("HEALTH_TIMEOUT_SECONDS", "3")),
+        # The worker polls every minute; 10 minutes without a new row means ingestion stopped.
+        max_data_age_seconds=int(os.getenv("MAX_DATA_AGE_SECONDS", "600")),
     )
