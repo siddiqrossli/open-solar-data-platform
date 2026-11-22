@@ -68,6 +68,9 @@ services:
       # logs in as grafana_reader, which can only SELECT.
       - GF_AUTH_ANONYMOUS_ENABLED=true
       - GF_AUTH_ANONYMOUS_ORG_ROLE=Viewer
+      # Open the solar dashboard at "/". Grafana's default home page asks for the visitor's
+      # teams, which anonymous visitors may not read, and shows an "Unauthorized" toast.
+      - GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH=/etc/grafana-dashboards/solar_dashboard.json
       - GF_SERVER_ROOT_URL=${GRAFANA_ROOT_URL:-http://localhost:3001}
       - GRAFANA_DB_PASSWORD=${GRAFANA_DB_PASSWORD:?set GRAFANA_DB_PASSWORD in .env}
       # host:port of PostgreSQL as seen from the grafana container
