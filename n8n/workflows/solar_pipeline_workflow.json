@@ -1,0 +1,367 @@
+{
+  "id": "OpenSolarAlerts1",
+  "name": "Open Solar Ingestion & Forecast Alerting Pipeline",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hoursInterval": 1
+            }
+          ]
+        }
+      },
+      "id": "1",
+      "name": "Hourly Schedule Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        200,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "url": "https://api.open-meteo.com/v1/forecast",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "latitude",
+              "value": "3.1390"
+            },
+            {
+              "name": "longitude",
+              "value": "101.6869"
+            },
+            {
+              "name": "hourly",
+              "value": "temperature_2m,relative_humidity_2m,cloud_cover,wind_speed_10m,shortwave_radiation,direct_radiation,diffuse_radiation"
+            },
+            {
+              "name": "timezone",
+              "value": "Asia/Kuala_Lumpur"
+            },
+            {
+              "name": "forecast_days",
+              "value": "3"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "2",
+      "name": "Fetch Open-Meteo Data",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        300
+      ],
+      "onError": "continueRegularOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "jsCode": "// Evaluate solar KPIs and forecast risk for the next 72 h (Kuala Lumpur, 10 kWp array).\n// Thresholds mirror ml/predict.py: P = P_rated * (GHI/1000) * [1 - gamma*(T-25)] * PR\nconst CFG = {\n  ratedKw: 10.0,\n  gamma: 0.004,              // temperature derating coefficient per degC above 25\n  performanceRatio: 0.80,\n  clearSkyPeakWm2: 1000,     // clear-sky GHI proxy at solar noon near the equator\n  cloudSeverePct: 80,        // hour counts as overcast at or above this cloud cover\n  attenuationSevere: 0.70,   // ...and when GHI is at least 70% below the clear-sky proxy\n  attenuationMinHours: 3,    // consecutive daylight hours needed to raise an alert\n  heatDeratingAlertPct: 3.6, // = ambient >= 34 degC\n};\n\nconst solarProxy = (hour) => (hour >= 6.5 && hour <= 19.0 ? Math.sin(Math.PI * (hour - 6.5) / 12.5) : 0);\n\nconst data = $input.first().json || {};\nconst hourly = data.hourly || {};\nconst times = hourly.time || [];\nconst ghi = hourly.shortwave_radiation || [];\nconst cloud = hourly.cloud_cover || [];\nconst temp = hourly.temperature_2m || [];\nconst offsetMs = (data.utc_offset_seconds || 0) * 1000;\nconst nowMs = Date.now();\n\nconst status = times.length > 0 ? 'SUCCESS' : 'NO_DATA';\nconst maxRadiation = Math.max(...ghi, 0);\nconst avgRadiation = ghi.length ? Number((ghi.reduce((a, b) => a + b, 0) / ghi.length).toFixed(1)) : 0;\n\nconst alerts = [];\nlet forecastKwh = 0;\nlet run = [];\nconst attenuationWindows = [];\nconst hotHours = [];\n\nconst closeRun = () => {\n  if (run.length >= CFG.attenuationMinHours) attenuationWindows.push(run);\n  run = [];\n};\n\nfor (let i = 0; i < times.length; i++) {\n  const t = times[i];                                    // local time, e.g. 2026-11-21T13:00\n  const epochMs = Date.parse(t + 'Z') - offsetMs;\n  if (epochMs + 3600e3 <= nowMs) continue;               // only current + future hours\n  const hour = parseInt(t.slice(11, 13), 10) + parseInt(t.slice(14, 16), 10) / 60;\n  const proxy = solarProxy(hour);\n  const g = Number(ghi[i] ?? 0);\n  const T = temp[i];\n\n  if (proxy > 0) {\n    const derating = T == null ? 0 : Math.max(0, CFG.gamma * (T - 25));\n    forecastKwh += CFG.ratedKw * (Math.max(0, g) / 1000) * (1 - derating) * CFG.performanceRatio;\n    if (derating * 100 >= CFG.heatDeratingAlertPct) hotHours.push({ t, T, derating });\n  }\n\n  // Ignore dawn/dusk where the clear-sky proxy itself is tiny\n  if (proxy >= 0.3) {\n    const clearSky = CFG.clearSkyPeakWm2 * proxy;\n    const attenuation = 1 - g / clearSky;\n    if (Number(cloud[i] ?? 0) >= CFG.cloudSeverePct && attenuation >= CFG.attenuationSevere) {\n      run.push({ t, cloud: cloud[i], g, attenuation });\n      continue;\n    }\n  }\n  closeRun();\n}\ncloseRun();\n\n// Remember alerted forecast hours so the hourly run sends each risk once, not every hour.\n// Workflow static data persists only for executions of the active workflow, not manual test runs.\nconst memory = $getWorkflowStaticData('global');\nmemory.alertedHours = memory.alertedHours || {};\nfor (const [key, epoch] of Object.entries(memory.alertedHours)) {\n  if (epoch + 3600e3 <= nowMs) delete memory.alertedHours[key];\n}\nconst unsent = (type, hours) => hours.filter((h) => !(`${type}|${h.t}` in memory.alertedHours));\nconst remember = (type, hours) => {\n  for (const h of hours) memory.alertedHours[`${type}|${h.t}`] = Date.parse(h.t + 'Z') - offsetMs;\n};\n\nfor (const w of attenuationWindows) {\n  if (unsent('SEVERE_CLOUD_ATTENUATION', w).length === 0) continue;\n  remember('SEVERE_CLOUD_ATTENUATION', w);\n  const meanAtt = w.reduce((a, h) => a + h.attenuation, 0) / w.length;\n  const meanCloud = w.reduce((a, h) => a + Number(h.cloud), 0) / w.length;\n  alerts.push({\n    type: 'SEVERE_CLOUD_ATTENUATION',\n    start: w[0].t,\n    end: w[w.length - 1].t,\n    hours: w.length,\n    mean_attenuation_pct: Number((meanAtt * 100).toFixed(0)),\n    mean_cloud_cover_pct: Number(meanCloud.toFixed(0)),\n  });\n}\n\nconst newHotHours = unsent('HIGH_HEAT_DERATING', hotHours);\nif (newHotHours.length) {\n  remember('HIGH_HEAT_DERATING', newHotHours);\n  const worst = newHotHours.reduce((a, b) => (b.T > a.T ? b : a));\n  alerts.push({\n    type: 'HIGH_HEAT_DERATING',\n    hours: newHotHours.length,\n    first: newHotHours[0].t,\n    peak_time: worst.t,\n    peak_temp_c: worst.T,\n    peak_derating_pct: Number((worst.derating * 100).toFixed(1)),\n  });\n}\n\nconst fmt = (t) => t.replace('T', ' ');\nconst lines = alerts.map((a) => a.type === 'SEVERE_CLOUD_ATTENUATION'\n  ? `- Severe cloud attenuation ${fmt(a.start)} to ${fmt(a.end)} (${a.hours} h): GHI ~${a.mean_attenuation_pct}% below clear sky, cloud ${a.mean_cloud_cover_pct}%`\n  : `- High heat derating on ${a.hours} daylight hour(s), worst ${fmt(a.peak_time)}: ${a.peak_temp_c} degC, -${a.peak_derating_pct}% PV output`);\n\nreturn [{\n  json: {\n    timestamp: new Date().toISOString(),\n    location: `${data.latitude}, ${data.longitude}`,\n    timezone: data.timezone,\n    records_count: times.length,\n    peak_solar_radiation_wm2: maxRadiation,\n    avg_solar_radiation_wm2: avgRadiation,\n    forecast_pv_yield_kwh: Number(forecastKwh.toFixed(2)),\n    status,\n    fetch_error: data.error ? String(data.error.message || data.error) : null,\n    alerts,\n    alert_count: alerts.length,\n    alert_summary: lines.join('\\n'),\n  },\n}];\n"
+      },
+      "id": "3",
+      "name": "Evaluate Solar KPIs & Forecast Risk",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        680,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "c1",
+              "leftValue": "={{ $json.status }}",
+              "rightValue": "SUCCESS",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "4",
+      "name": "Data Quality Passed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        920,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "c7",
+              "leftValue": "={{ $json.alert_count }}",
+              "operator": {
+                "type": "number",
+                "operation": "gt"
+              },
+              "rightValue": 0
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "7",
+      "name": "Forecast Risk Detected?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        1160,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Format one plain-text Telegram alert from either branch.\nconst k = $input.first().json;\nconst kl = new Date().toLocaleString('en-GB', { timeZone: 'Asia/Kuala_Lumpur', hour12: false });\nlet text;\nlet severity;\n\nif (k.status !== 'SUCCESS') {\n  severity = 'CRITICAL';\n  text = [\n    '[CRITICAL] Open Solar pipeline: data ingestion failed',\n    `Status: ${k.status}`,\n    k.fetch_error ? `Error: ${k.fetch_error}` : 'Open-Meteo returned no hourly records.',\n    `Checked: ${kl} MYT`,\n  ].join('\\n');\n} else {\n  severity = 'WARNING';\n  text = [\n    `[WARNING] Solar forecast risk for ${k.location} (Open-Meteo forecast window)`,\n    k.alert_summary,\n    `Forecast PV yield (10 kWp): ${k.forecast_pv_yield_kwh} kWh | Peak GHI: ${k.peak_solar_radiation_wm2} W/m2`,\n    `Checked: ${kl} MYT`,\n  ].join('\\n');\n}\n\nreturn [{ json: { ...k, severity, alert_text: text } }];\n"
+      },
+      "id": "8",
+      "name": "Build Alert Message",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1400,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.telegram.org/bot{{ $env.TELEGRAM_BOT_TOKEN }}/sendMessage",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ chat_id: $env.TELEGRAM_CHAT_ID, text: $json.alert_text, disable_web_page_preview: true }) }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "11",
+      "name": "Send Telegram Alert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1640,
+        460
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000
+    },
+    {
+      "parameters": {
+        "url": "http://api:8000/api/v1/health",
+        "options": {
+          "timeout": 15000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "13",
+      "name": "Check Platform Health",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        560
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "c14",
+              "leftValue": "={{ $json.statusCode }}",
+              "rightValue": 200,
+              "operator": {
+                "type": "number",
+                "operation": "notEquals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "14",
+      "name": "Platform Unhealthy?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        680,
+        560
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// /api/v1/health returns 503 with per-component detail, or the request itself failed (API down).\nconst r = $input.first().json;\nconst kl = new Date().toLocaleString('en-GB', { timeZone: 'Asia/Kuala_Lumpur', hour12: false });\nconst components = (r.body && r.body.components) || {};\nconst failing = Object.entries(components)\n  .filter(([, c]) => c.status !== 'ok')\n  .map(([name, c]) => `- ${name}: ${c.detail || c.status}`);\nconst reason = r.statusCode\n  ? `HTTP ${r.statusCode}`\n  : `API unreachable: ${r.error ? (r.error.message || JSON.stringify(r.error)) : 'no response'}`;\nconst text = [\n  '[CRITICAL] Open Solar platform health check failed',\n  reason,\n  ...failing,\n  `Checked: ${kl} MYT`,\n].join('\\n');\nreturn [{ json: { severity: 'CRITICAL', alert_text: text } }];\n"
+      },
+      "id": "15",
+      "name": "Build Health Alert",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        920,
+        560
+      ]
+    }
+  ],
+  "connections": {
+    "Hourly Schedule Trigger": {
+      "main": [
+        [
+          {
+            "node": "Fetch Open-Meteo Data",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Check Platform Health",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Open-Meteo Data": {
+      "main": [
+        [
+          {
+            "node": "Evaluate Solar KPIs & Forecast Risk",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Evaluate Solar KPIs & Forecast Risk": {
+      "main": [
+        [
+          {
+            "node": "Data Quality Passed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Data Quality Passed?": {
+      "main": [
+        [
+          {
+            "node": "Forecast Risk Detected?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Alert Message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Forecast Risk Detected?": {
+      "main": [
+        [
+          {
+            "node": "Build Alert Message",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Build Alert Message": {
+      "main": [
+        [
+          {
+            "node": "Send Telegram Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Platform Health": {
+      "main": [
+        [
+          {
+            "node": "Platform Unhealthy?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Platform Unhealthy?": {
+      "main": [
+        [
+          {
+            "node": "Build Health Alert",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Build Health Alert": {
+      "main": [
+        [
+          {
+            "node": "Send Telegram Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}

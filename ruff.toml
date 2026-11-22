@@ -1,0 +1,14 @@
+target-version = "py311"
+line-length = 120
+extend-exclude = [".venv", "data", "logs", "models"]
+
+[lint]
+# pycodestyle errors, pyflakes, import sorting hygiene, bugbear
+select = ["E", "F", "W", "B"]
+ignore = ["E501"]
+
+[lint.per-file-ignores]
+# Tests add the project root to sys.path before importing project modules
+"tests/*" = ["E402"]
+# FastAPI's dependency-injection idiom uses Depends()/Query() as defaults
+"api/*" = ["B008"]

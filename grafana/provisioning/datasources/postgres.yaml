@@ -1,0 +1,21 @@
+apiVersion: 1
+
+datasources:
+  - name: PostgreSQL-Solar
+    uid: PostgreSQL-Solar
+    type: postgres
+    access: proxy
+    url: postgres:5432
+    database: solar_platform
+    # Read-only role created by database/02_grafana_reader.sh
+    user: grafana_reader
+    secureJsonData:
+      password: $GRAFANA_DB_PASSWORD
+    jsonData:
+      sslmode: disable
+      maxOpenConns: 5
+      maxIdleConns: 2
+      connMaxLifetime: 14400
+      postgresVersion: 1700
+    isDefault: true
+    editable: false

@@ -1,7 +1,16 @@
-requests
-pandas
-sqlalchemy
-psycopg[binary]
-pydantic
-python-dotenv
-pytest
+# Pinned so a rebuild on the server installs what was tested.
+# scikit-learn/joblib must match the versions that saved models/solar_forecast_model.joblib.
+requests==2.34.2
+numpy==2.4.6
+pandas==3.1.1
+sqlalchemy==2.1.9
+psycopg[binary]==3.3.9
+pydantic==2.14.4
+python-dotenv==1.2.4
+pytest==9.2.0
+pika==1.5.0
+scikit-learn==1.9.1
+joblib==1.6.0
+fastapi==0.165.0
+uvicorn[standard]==0.54.0
+httpx==0.28.1

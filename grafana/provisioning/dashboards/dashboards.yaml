@@ -1,0 +1,11 @@
+apiVersion: 1
+
+providers:
+  - name: 'Solar Platform Dashboards'
+    orgId: 1
+    folder: 'Solar Analytics'
+    type: file
+    disableDeletion: false
+    editable: true
+    options:
+      path: /etc/grafana-dashboards
